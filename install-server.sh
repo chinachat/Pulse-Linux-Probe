@@ -8,6 +8,9 @@ fi
 install -d "$DIR"
 echo 'Copy server.py, index.html, app.js, style.css and agent.sh into this directory before running this installer.'
 test -f "$DIR/server.py" || { echo "server.py not found in $DIR" >&2; exit 1; }
+# /etc/pulse-probe 必须存在，否则下面写 env 文件会失败、set -e 在写完 unit 后中止，
+# 服务永远不会被 enable（EnvironmentFile 是可选前缀 -，手工启动时还会没有密码）。
+install -d -m 755 /etc/pulse-probe
 cat > /etc/systemd/system/pulse-probe.service <<'UNIT'
 [Unit]
 Description=Pulse Linux Probe

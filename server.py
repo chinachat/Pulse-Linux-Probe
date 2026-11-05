@@ -2,7 +2,7 @@
 """Pulse Linux Probe server - multi-node Linux monitoring dashboard."""
 import base64, hashlib, hmac, json, logging, os, re, secrets, sys, threading, time
 from http import HTTPStatus
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -397,7 +397,6 @@ def save_data(force=False):
     now = time.time()
     if not force and now - _LAST_SAVE < _SAVE_DEBOUNCE:
         return
-    _LAST_SAVE = now
     started = time.perf_counter()
     nonce = secrets.token_bytes(16)
     serializable = dict(DATA)
@@ -405,9 +404,14 @@ def save_data(force=False):
     cipher = crypt(json.dumps(serializable, separators=(",", ":")).encode(), nonce, DATA_KEY)
     tag = hmac.new(DATA_KEY, nonce + cipher, hashlib.sha256).digest()
     tmp = DATA_FILE.with_suffix(".tmp")
-    tmp.write_bytes(base64.b64encode(FILE_MAGIC_V2 + SALT + nonce + tag + cipher))
+    with open(tmp, "wb") as fh:
+        fh.write(base64.b64encode(FILE_MAGIC_V2 + SALT + nonce + tag + cipher))
+        fh.flush()
+        os.fsync(fh.fileno())  # 先落盘再原子替换：崩溃/断电后 rename 不会指向半写文件
     os.chmod(tmp, 0o600)
     os.replace(tmp, DATA_FILE)  # atomic rename; a crash cannot corrupt data.enc
+    # 写成功后再推进去抖时间：写失败（如磁盘满）时下一次调用会重试，而不是被跳过
+    _LAST_SAVE = now
     # 自调节去抖：写盘全程持 LOCK，节点多/历史长时单次写盘可达秒级。
     # 让间隔跟随实测耗时，把写盘占用压到约 10% 时间以内。
     # 代价是崩溃时可能丢失更长的窗口（最多 SAVE_DEBOUNCE_MAX 秒），
@@ -418,7 +422,10 @@ def save_data(force=False):
 def flush_data():
     """收到 SIGTERM / 进程退出时，把去抖窗口内还没落盘的上报补写一次。"""
     try:
-        save_data(force=True)
+        # 必须和请求线程用同一把锁：退出时若与正在写 data.tmp 的 worker 并发，
+        # 可能把半写文件 os.replace 成 data.enc，下次启动 HMAC 校验失败直接拒绝启动。
+        with LOCK:
+            save_data(force=True)
     except Exception:
         log.exception("failed to flush data on shutdown")
 
@@ -438,10 +445,22 @@ def prune_login_failures(now):
             LOGIN_FAILURES.pop(ip, None)
 
 def key_matches(candidate, keys):
-    """常量时间比较 API Key，避免逐字节比较带来的时序泄漏。"""
+    """常量时间比较 API Key，避免逐字节比较带来的时序泄漏。
+
+    hmac.compare_digest 对含非 ASCII 字符的 str 会抛 TypeError（未认证请求
+    带 X-API-Key: café 就能打崩线程），所以统一按 bytes 比较，非法输入直接不匹配。
+    """
+    try:
+        cand = str(candidate).encode("utf-8")
+    except (UnicodeError, TypeError):
+        return False
     matched = False
     for k in keys:
-        matched |= hmac.compare_digest(str(k.get("key", "")), str(candidate))
+        try:
+            kb = str(k.get("key", "")).encode("utf-8")
+        except (UnicodeError, TypeError):
+            continue
+        matched |= hmac.compare_digest(kb, cand)
     return matched
 
 def clamp_num(value, lo, hi):
@@ -466,7 +485,8 @@ def sanitize_report(body):
             clean[field] = clamp_num(body[field], lo, hi)
     for field, limit, default in REPORT_STRINGS:
         raw = body.get(field, default)
-        clean[field] = (default if raw is None else str(raw))[:limit]
+        # 控制字符会破坏日志行/CSV 等下游展示，统一剥掉（CRLF 注入）
+        clean[field] = re.sub(r"[\x00-\x1f\x7f]", "", default if raw is None else str(raw))[:limit]
     clean["hostname"] = clean["hostname"] or "unknown"
     # 国家码只保留字母，前端还有一次正则校验（双保险，避免拼进 innerHTML）
     clean["country"] = re.sub(r"[^A-Za-z]", "", str(body.get("country", "")))[:2].upper()
@@ -617,6 +637,9 @@ def clock(ts):
     return time.strftime("%m-%d %H:%M", time.localtime(clamp_num(ts, 0, 4e9)))
 
 class App(SimpleHTTPRequestHandler):
+    # 单连接读写超时：慢速/半开连接不能无限占住工作线程（socketserver 默认 None）
+    timeout = 10
+
     def __init__(self, *args, **kwargs):
         # 静态文件必须相对脚本目录解析：SimpleHTTPRequestHandler 默认用进程 CWD，
         # 而 DATA_DIR 默认用脚本目录；两者不一致时从别处启动服务会整站 404。
@@ -648,8 +671,10 @@ class App(SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
         except (TypeError, ValueError):
             length = 0
-        if length > MAX_BODY:
-            return False  # sentinel: body too large (caller replies 413)
+        # 负数 Content-Length（如 -1）会绕过上限：rfile.read(-1) 会一直读到 EOF，
+        # 无 socket 超时的情况下未认证客户端可以借此无限阻塞线程/撑爆内存。
+        if length < 0 or length > MAX_BODY:
+            return False  # sentinel: body too large / invalid (caller replies 413)
         try:
             body = json.loads(self.rfile.read(length))
         except (ValueError, json.JSONDecodeError):
@@ -659,7 +684,10 @@ class App(SimpleHTTPRequestHandler):
         return body if isinstance(body, dict) else None
 
     def session_token(self):
-        c = SimpleCookie(self.headers.get("Cookie"))
+        try:
+            c = SimpleCookie(self.headers.get("Cookie"))
+        except CookieError:
+            return None  # 畸形 Cookie（如 a(b=c）抛 CookieError，不能让它打崩线程
         morsel = c.get("probe_session")
         return morsel.value if morsel else None
 
@@ -668,8 +696,10 @@ class App(SimpleHTTPRequestHandler):
         # forwarded headers when PROBE_TRUST_PROXY is explicitly enabled,
         # otherwise anyone could spoof their displayed IP.
         if TRUST_PROXY:
-            xff = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-            if xff: return self._clean_forwarded(xff)
+            # 取最右一跳：反向代理总是把真实来源追加在 X-Forwarded-For 末尾，
+            # 取最左项时客户端可以自己预填伪造 IP，每次登录都换一个计数桶。
+            parts = [p.strip() for p in self.headers.get("X-Forwarded-For", "").split(",") if p.strip()]
+            if parts: return self._clean_forwarded(parts[-1])
             xri = self.headers.get("X-Real-IP", "").strip()
             if xri: return self._clean_forwarded(xri)
         return self.client_address[0]
@@ -757,6 +787,16 @@ class App(SimpleHTTPRequestHandler):
             "events": derive_events(raw_load, raw_ping, thresholds),
         })
 
+    def do_HEAD(self):
+        # HEAD 同样要过静态白名单：SimpleHTTPRequestHandler.do_HEAD 会服务 ROOT 下
+        # 任意文件（HEAD /server.py 返回 200 + 文件大小），与 GET 的白名单策略矛盾。
+        parsed, path = urlparse(self.path), urlparse(self.path).path
+        name = "index.html" if path in ("/", "/admin") else path.lstrip("/")
+        if name not in STATIC_FILES:
+            return self.send_empty(404)
+        self.path = "/" + name
+        return super().do_HEAD()
+
     def do_GET(self):
         parsed, path = urlparse(self.path), urlparse(self.path).path
         if path == "/api/health":
@@ -822,7 +862,11 @@ class App(SimpleHTTPRequestHandler):
             host = self.headers.get("Host", "")
             if not PUBLIC_URL and not HOST_RE.fullmatch(host):
                 return self.send_json({"error": "invalid host header"}, 400)
-            origin = PUBLIC_URL or f"http://{host}"
+            # 管理员从 HTTPS 访问时必须生成 https:// 的安装命令，否则客户端
+            # 每分钟把 X-API-Key 明文发出去；X-Forwarded-Proto 与 Secure cookie
+            # 用的是同一个判断（反代下由 nginx 追加）。
+            scheme = "https" if self.headers.get("X-Forwarded-Proto") == "https" else "http"
+            origin = PUBLIC_URL or f"{scheme}://{host}"
             s = DATA["settings"]
             def ph(k): return s.get(k, "")
             script = get_agent_script().replace("__SERVER__", origin).replace("__API_KEY__", key)\
@@ -851,31 +895,39 @@ class App(SimpleHTTPRequestHandler):
         if path == "/api/login":
             ip = self.client_ip()
             now = time.time()
+            # 锁内只做校验/计数/建会话，响应写到锁外再发：
+            # 慢客户端读 socket 时不能占着全局锁把其它端点和上报全部卡住。
+            resp = None
             with LOCK:
                 prune_login_failures(now)
                 fails = [t for t in LOGIN_FAILURES.get(ip, []) if now - t < LOGIN_WINDOW]
                 if len(fails) >= LOGIN_MAX_FAILURES:
                     log.warning("login rate-limited for %s", ip)
-                    return self.send_json({"error": "too many attempts, try again later"}, 429)
-                username, password = str(body.get("username", "")), str(body.get("password", ""))
-                # 两个比较都要算完（& 而不是 and），避免用户名错时整个跳过密码比较
-                user_ok = hmac.compare_digest(username.encode(), admin_user().encode())
-                pass_ok = hmac.compare_digest(password.encode(), ADMIN_PASSWORD.encode())
-                if not (user_ok & pass_ok):
-                    fails.append(now); LOGIN_FAILURES[ip] = fails
-                    log.warning("login failed for user %r from %s", username, ip)
-                    return self.send_json({"error": "invalid credentials"}, 401)
-                LOGIN_FAILURES.pop(ip, None)
-                prune_sessions()
-                log.info("login ok for %r from %s", username, ip)
-                token = secrets.token_urlsafe(32)
-                csrf = secrets.token_urlsafe(32)
-                SESSIONS[token] = {"expiry": now + SESSION_TTL, "csrf": csrf}
+                    resp = ({"error": "too many attempts, try again later"}, 429)
+                else:
+                    username, password = str(body.get("username", "")), str(body.get("password", ""))
+                    # 两个比较都要算完（& 而不是 and），避免用户名错时整个跳过密码比较
+                    user_ok = hmac.compare_digest(username.encode(), admin_user().encode())
+                    pass_ok = hmac.compare_digest(password.encode(), ADMIN_PASSWORD.encode())
+                    if not (user_ok & pass_ok):
+                        fails.append(now); LOGIN_FAILURES[ip] = fails
+                        log.warning("login failed for user %r from %s", username, ip)
+                        resp = ({"error": "invalid credentials"}, 401)
+                    else:
+                        LOGIN_FAILURES.pop(ip, None)
+                        prune_sessions()
+                        log.info("login ok for %r from %s", username, ip)
+                        token = secrets.token_urlsafe(32)
+                        csrf = secrets.token_urlsafe(32)
+                        SESSIONS[token] = {"expiry": now + SESSION_TTL, "csrf": csrf}
+                        resp = ({"ok": True, "csrf": csrf}, 200, token)
+            if len(resp) == 2:
+                return self.send_json(resp[0], resp[1])
             secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
             self.send_response(200)
-            self.send_header("Set-Cookie", f"probe_session={token}; HttpOnly; SameSite=Strict; Path=/{secure}")
+            self.send_header("Set-Cookie", f"probe_session={resp[2]}; HttpOnly; SameSite=Strict; Path=/{secure}")
             self.end_headers()
-            return self.wfile.write(json.dumps({"ok": True, "csrf": csrf}).encode())
+            return self.wfile.write(json.dumps(resp[0]).encode())
         if path == "/api/report":
             key = self.headers.get("X-API-Key", "")
             with LOCK:
@@ -944,8 +996,9 @@ class App(SimpleHTTPRequestHandler):
             with LOCK:
                 node = DATA["nodes"].get(node_id)
                 if node:
-                    node["name"] = str(body.get("name", node.get("name", "")))[:60]
-                    node["country"] = str(body.get("country", node.get("country", "")))[:2].upper()
+                    # 与上报路径同样净化：去控制字符、国家码只留字母（防日志注入/坏标记）
+                    node["name"] = re.sub(r"[\x00-\x1f\x7f]", "", str(body.get("name", node.get("name", ""))))[:60]
+                    node["country"] = re.sub(r"[^A-Za-z]", "", str(body.get("country", node.get("country", ""))))[:2].upper()
                     save_data(force=True)
             if not node: return self.send_json({"error": "node not found"}, 404)
             return self.send_json(node)

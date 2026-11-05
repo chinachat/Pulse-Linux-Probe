@@ -8,6 +8,10 @@ if [ "$(id -u)" -ne 0 ]; then
   echo 'This installer must run as root (it writes /usr/local/bin, /var/lib and the root crontab).' >&2
   exit 1
 fi
+# 载荷依赖这些命令；缺了它们 cron 每分钟都会静默失败（错误被 >/dev/null 2>&1 吞掉）
+for bin in bash awk free df curl; do
+  command -v "$bin" >/dev/null 2>&1 || { echo "Missing required command: $bin" >&2; exit 1; }
+done
 install -d /usr/local/bin
 cat > /usr/local/bin/linux-probe-payload <<'EOF'
 #!/usr/bin/env bash
@@ -38,7 +42,9 @@ mem=$(free | awk '/Mem:/ {print int($3*100/$2)}')
 # 锚定 Capacity 列（形如 42%）而不是写死列号：设备名或挂载点里一旦有空格，列号会整体错位，
 # 百分比会取到 Available 这类数字，容量也会算成 0。df -P 的列序固定为
 # Filesystem / total / used / avail / Capacity / Mounted-on，所以 Capacity 往前数第 3 列是 total。
-disk=$(df -P / 2>/dev/null | awk 'NR>1 {for(i=2;i<=NF;i++) if($i ~ /^[0-9]+%$/){sub(/%/,"",$i); print $i; exit}}')
+# -k：POSIXLY_CORRECT 环境下 df 默认 512 字节块，容量会差一倍；固定 1K 块。
+# 锚定 Capacity 列（NN%）并加 cap<4 保护：设备名含空格导致列错位时不至于取到 $0/-1。
+disk=$(df -Pk / 2>/dev/null | awk 'NR>1 {cap=0; for(i=2;i<=NF;i++) if($i ~ /^[0-9]+%$/){cap=i; break} if(cap<4) next; sub(/%/,"",$cap); print $cap; exit}')
 now=$(date +%s)
 state=/var/lib/linux-probe-network
 install -d /var/lib
@@ -68,8 +74,10 @@ if test -f "$country_cache"; then
   fi
 fi
 if test -z "$country"; then
-  country=$(curl -fsS --connect-timeout 3 https://ipapi.co/country/ 2>/dev/null | tr -cd 'A-Za-z' | head -c 2 || true)
-  echo "$country" > "$country_cache"
+  # --max-time 必须加：只限连接阶段时，对端接受连接却不返回会让载荷无限挂住，
+  # 每分钟的 cron 会越堆越多。查询失败留空且不写缓存，下次上报再试。
+  country=$(curl -fsS --connect-timeout 3 --max-time 5 https://ipapi.co/country/ 2>/dev/null | tr -cd 'A-Za-z' | head -c 2 || true)
+  if test -n "$country"; then echo "$country" > "$country_cache"; fi
 fi
 # Cache OS info (never changes)。缓存里现在有 4 行（全名/版本号/代号/发行版 ID），
 # 旧版本只写 1 行，所以用行数判断而不是"文件存在与否"，否则版本号会永远空着。
@@ -87,7 +95,7 @@ EOF_OS
 fi
 cpu_cores=$(nproc 2>/dev/null || grep -c processor /proc/cpuinfo 2>/dev/null || echo 0)
 mem_total=$(awk '/MemTotal/ {printf "%.0f\n", $2*1024}' /proc/meminfo 2>/dev/null || echo 0)
-disk_total=$(df -P / 2>/dev/null | awk 'NR>1 {for(i=2;i<=NF;i++) if($i ~ /^[0-9]+%$/){printf "%.0f\n", $(i-3)*1024; exit}}' 2>/dev/null || echo 0)
+disk_total=$(df -Pk / 2>/dev/null | awk 'NR>1 {cap=0; for(i=2;i<=NF;i++) if($i ~ /^[0-9]+%$/){cap=i; break} if(cap<4) next; printf "%.0f\n", $(cap-3)*1024; exit}' 2>/dev/null || echo 0)
 
 # ---------- 规格信息（型号/内核/架构/虚拟化等，均为可选字段） ----------
 # 型号、内核、架构不会变：缓存到 /var/lib，避免每分钟重新解析 /proc/cpuinfo
@@ -162,13 +170,14 @@ tcp_conn=$(awk 'FNR>1 && $4=="01" {n++} END {print n+0}' /proc/net/tcp /proc/net
 do_ping() {
   local t="${1:-}" h p s t1
   case "$t" in
-    ''|*[!A-Za-z0-9.:-]*|*::*) echo 0; return ;;
+    '') echo 0; return ;;                          # 未配置目标：0 = 无数据（前端不显示徽章）
+    *[!A-Za-z0-9.:-]*|*::*) echo -1; return ;;     # 非法目标按超时处理，不要伪装成 0ms
     *:*) ;;
-    *) echo 0; return ;;
+    *) echo -1; return ;;
   esac
   h=${t%%:*}; p=${t##*:}
-  case "$p" in ''|*[!0-9]*) echo 0; return ;; esac
-  test "$p" -ge 1 && test "$p" -le 65535 || { echo 0; return; }
+  case "$p" in ''|*[!0-9]*) echo -1; return ;; esac
+  test "$p" -ge 1 && test "$p" -le 65535 || { echo -1; return; }
   # busybox 等非 GNU date 不支持 %N 时退化为秒级精度
   s=$(date +%s%N 2>/dev/null || true); case "$s" in *%N*) s=$(date +%s)000000000 ;; esac
   # 单引号 + 位置参数：h/p 经白名单校验后才展开，杜绝命令注入
@@ -272,13 +281,13 @@ _fields="${_fields:+$_fields,}\"ifaces\":[${_ifaces}]"
 # 极简系统（busybox df 等）不支持 -l 时会拿到空结果，这里退回不带 -l 再试一次，仍然有 timeout 兜底，
 # 并在 awk 里把网络文件系统（host:/export、//server/share）滤掉。
 # 伪文件系统与快照设备排除；同一设备只留第一次（bind mount 会重复出现）；按容量取前 8。
-disks_raw=$(timeout 5 df -P -l 2>/dev/null) || disks_raw=""
+disks_raw=$(timeout 5 df -P -l -k 2>/dev/null) || disks_raw=""
 # 退回不带 -l 时，df 不会替我们排除网络文件系统，得自己滤（见下面的 netfilter）。
 # 注意不能在 -l 生效时也按"设备名含冒号"过滤：那只在退回路径下才成立，
 # 正常路径下误伤面更大。
 netfilter=0
 if test -z "$disks_raw"; then
-  disks_raw=$(timeout 5 df -P 2>/dev/null) || disks_raw=""
+  disks_raw=$(timeout 5 df -P -k 2>/dev/null) || disks_raw=""
   netfilter=1
 fi
 disks_parsed=$(printf '%s\n' "$disks_raw" | awk -v netfilter="$netfilter" '
@@ -317,10 +326,12 @@ _fields="${_fields:+$_fields,}\"disks\":[${_disks}]"
 # 一块盘可能被拆成多个分区，也可能被 LVM / RAID / dm-crypt 盖住，df 里只看得见逻辑卷或阵列。
 # lsblk 能给出父子关系，服务端据此把文件系统归回物理盘。lsblk 缺失（极简系统）时留空，
 # 前端会退回"只显示文件系统"的视图。
-# -b 让 SIZE 直接是字节，省得再解析 K/M/G/T 单位；-P 输出 KEY="value" 形式，好解析。
-# 不按 name 去重：lsblk 会把多父设备（RAID 阵列）在每个成员下各列一次，
-# 这个重复正是"这块盘属于某个阵列"的唯一线索。
+# -o 里带 ROTA 在老 util-linux（如 CentOS 7 的 2.23）上整条命令会失败，
+# 导致所有硬件盘消失；失败时退回不带 ROTA 的版本（rota 未知记 0）。
 hdisks_raw=$(timeout 5 lsblk -b -P -o NAME,TYPE,SIZE,MOUNTPOINT,PKNAME,MODEL,ROTA 2>/dev/null) || hdisks_raw=""
+if test -z "$hdisks_raw"; then
+  hdisks_raw=$(timeout 5 lsblk -b -P -o NAME,TYPE,SIZE,MOUNTPOINT,PKNAME,MODEL 2>/dev/null) || hdisks_raw=""
+fi
 _hdisks=""
 add_hdisk() {
   local n t mo pn
@@ -348,8 +359,12 @@ $(printf '%s\n' "$hdisks_raw" | awk '
       val[k] = v
     }
     if (val["NAME"] != "") {
+      # 只要真正的块设备：跳过 loop/ram/zram/sr 等伪设备，免得把 64 条名额占满
+      if (val["NAME"] ~ /^(loop|ram|zram|sr)[0-9]*$/) { delete val; next }
+      if (val["TYPE"] != "" && val["TYPE"] !~ /^(disk|part|rom|lvm|raid|mpath|bcache)$/) { delete val; next }
       mnt = val["MOUNTPOINT"]; gsub(/\|/, "", mnt)      # | 是下面的字段分隔符
-      printf "%s|%s|%s|%s|%s|%s|%s\n", val["NAME"], val["TYPE"], val["SIZE"], mnt, val["PKNAME"], val["MODEL"], val["ROTA"]
+      mdl = val["MODEL"]; gsub(/\|/, "", mdl)           # 型号里的 | 也会错位字段
+      printf "%s|%s|%s|%s|%s|%s|%s\n", val["NAME"], val["TYPE"], val["SIZE"], mnt, val["PKNAME"], mdl, val["ROTA"]
     }
     delete val
   }' 2>/dev/null | head -n 64)
@@ -358,10 +373,24 @@ _fields="${_fields:+$_fields,}\"hdisks\":[${_hdisks}]"
 printf '{%s}' "$_fields"
 EOF
 chmod 755 /usr/local/bin/linux-probe-payload
-report="$(/usr/local/bin/linux-probe-payload)"
-curl -fsS --connect-timeout 10 --max-time 30 -X POST "$SERVER/api/report" -H "X-API-Key: $API_KEY" -H 'Content-Type: application/json' -d "$report" >/dev/null
+# 首次上报失败（服务端临时故障、网络、密钥错）不能中断安装：payload 已落盘，
+# cron 装好后每分钟都会重试；这里只告警并继续装 cron。
+report="$(/usr/local/bin/linux-probe-payload)" || true
+if ! curl -fsS --connect-timeout 10 --max-time 30 -X POST "$SERVER/api/report" -H "X-API-Key: $API_KEY" -H 'Content-Type: application/json' -d "$report" >/dev/null; then
+  echo 'Warning: first report failed; the cron job is installed anyway and will retry every minute.' >&2
+fi
 # --max-time 必须加：没有它，服务端只接受连接却不返回时 curl 会一直挂着，
 # 上一分钟的 cron 还没结束、下一分钟又起一个，进程会越堆越多。
-line="* * * * * $(command -v curl) -fsS --max-time 30 -X POST $SERVER/api/report -H 'X-API-Key: $API_KEY' -H 'Content-Type: application/json' -d \"\$(/usr/local/bin/linux-probe-payload)\" >/dev/null 2>&1"
-(crontab -l 2>/dev/null | grep -v 'linux-probe-payload' || true; printf '%s\n' "$line") | crontab -
+line="* * * * * $(command -v curl) -fsS --max-time 30 -X POST \"$SERVER\"/api/report -H 'X-API-Key: $API_KEY' -H 'Content-Type: application/json' -d \"\$(/usr/local/bin/linux-probe-payload)\" >/dev/null 2>&1"
+# crontab -l 输出若没有结尾换行，直接追加会把新任务粘到上一行、整行 cron 语法就坏了；
+# 用 awk 保证每条记录都以换行结尾，再整体写回。临时文件里有 API Key，
+# 用 umask 077 保证普通用户读不到（mktemp 默认已是 600，兜底路径也要防）。
+(
+  umask 077
+  cron_tmp=$(mktemp) || cron_tmp=/tmp/linux-probe-cron.$$
+  ( crontab -l 2>/dev/null | grep -v 'linux-probe-payload' || true ) | awk '{print}' > "$cron_tmp"
+  printf '%s\n' "$line" >> "$cron_tmp"
+  crontab "$cron_tmp"
+  rm -f "$cron_tmp"
+)
 echo 'Linux Probe installed.'

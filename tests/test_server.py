@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -247,7 +248,9 @@ class ServerTest(unittest.TestCase):
 
     def test_13_x_forwarded_for(self):
         # PROBE_TRUST_PROXY=1 is set in setUpClass: the recorded peer address must
-        # come from the first X-Forwarded-For entry, not the TCP peer.
+        # come from the LAST X-Forwarded-For entry (the hop appended by the trusted
+        # reverse proxy), not the first — the first can be pre-filled by the client
+        # to get a fresh login-rate-limit bucket on every attempt.
         # 公网接口不再下发 ip（对端地址≠节点公网 IP），所以改从后台接口验证。
         status, _, raw = http(self.base, "POST", "/api/admin/keys",
                               {"label": "xff"},
@@ -261,7 +264,7 @@ class ServerTest(unittest.TestCase):
         _, _, raw = http(self.base, "GET", "/api/admin/nodes",
                          headers={"Cookie": self.cookie})
         node = [n for n in json.loads(raw)["nodes"] if n["hostname"] == "xff-node"][0]
-        self.assertEqual(node["ip"], "203.0.113.7")     # 取 XFF 第一段，不带掩码
+        self.assertEqual(node["ip"], "10.0.0.1")     # 取 XFF 最后一跳，不带掩码
         # 公网接口无论如何都不该带 ip
         _, _, raw = http(self.base, "GET", "/api/nodes")
         pub = [n for n in json.loads(raw)["nodes"] if n["hostname"] == "xff-node"][0]
@@ -889,6 +892,51 @@ class RegressionTest(unittest.TestCase):
         node = json.loads(raw)["node"]
         self.assertTrue(node["hdisks_reported"])
         self.assertEqual(node["hardware_disks"], [])
+
+    def test_20_negative_content_length_rejected(self):
+        # Content-Length: -1 曾绕过 MAX_BODY（rfile.read(-1) 读到 EOF），
+        # 未认证客户端可借此无限阻塞线程/撑爆内存；现在直接 413。
+        req = (b"POST /api/login HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+               b"Content-Type: application/json\r\n"
+               b"Content-Length: -1\r\n\r\n"
+               b'{"username":"a","password":"b"}')
+        sock = socket.create_connection(("127.0.0.1", self.PORT), timeout=5)
+        try:
+            sock.sendall(req)
+            sock.shutdown(socket.SHUT_WR)
+            data = b""
+            while True:
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+        finally:
+            sock.close()
+        status_line = data.split(b"\r\n", 1)[0].decode("latin-1")
+        self.assertIn(" 413 ", status_line, status_line)
+
+    def test_21_head_does_not_leak_whitelisted_away(self):
+        # 继承的 SimpleHTTPRequestHandler.do_HEAD 曾把白名单外的文件
+        # 以 200 + 精确大小暴露（HEAD /server.py）。
+        for path in ("/server.py", "/agent.sh", "/data.enc"):
+            self.assertEqual(http(self.base, "HEAD", path)[0], 404, path)
+        self.assertEqual(http(self.base, "HEAD", "/")[0], 200)
+
+    def test_22_non_ascii_api_key_is_not_a_crash(self):
+        # hmac.compare_digest 对含非 ASCII 的 str 抛 TypeError，未认证请求
+        # 带 X-API-Key: café 就能打崩线程；现在按 bytes 比较，非法 key 只是 401。
+        for key in ("caf\u00e9", "lp_\u00e9"):
+            status, _, _ = http(self.base, "POST", "/api/report",
+                                {"hostname": "x"}, {"X-API-Key": key})
+            self.assertEqual(status, 401, key)
+
+    def test_23_malformed_cookie_does_not_crash(self):
+        # 畸形 Cookie（a(b=c）会抛 CookieError；/api/logout 在鉴权前解析 cookie。
+        status, _, _ = http(self.base, "POST", "/api/logout", {}, {"Cookie": "a(b=c"})
+        self.assertEqual(status, 200)
 
 
 class DataFileMigrationTest(unittest.TestCase):

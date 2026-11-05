@@ -27,10 +27,15 @@ function syncThemeBtn() {
 const api = (u, o = {}) => {
   const headers = { 'Content-Type': 'application/json', ...(o.headers || {}) };
   if (_csrf) headers['X-CSRF-Token'] = _csrf;
-  return fetch(u, { headers, ...o }).then(async r => {
+  // 注意先展开 o 再放 headers：反过来的话任何传了 o.headers 的调用都会把 CSRF 头整个覆盖掉
+  return fetch(u, { ...o, headers }).then(async r => {
     let b = {};
     try { b = await r.json(); } catch (_) { /* non-json body */ }
-    if (!r.ok) throw Error(b.error || 'HTTP ' + r.status);
+    if (!r.ok) {
+      const err = Error(b.error || 'HTTP ' + r.status);
+      err.status = r.status;  // 调用方可以据此区分 401/403/404
+      throw err;
+    }
     return b;
   });
 };
@@ -222,7 +227,9 @@ function renderRegionTabs(nodes) {
     const k = regionKey(n);
     counts.set(k, (counts.get(k) || 0) + 1);
   });
-  // 选中的地区没有节点了（被删除或改了国家码）就退回"全部"
+  // 选中的地区没有节点了（被删除或改了国家码）就退回"全部"；
+  // 注意：这里重置后不会重绘，所以下面的点击处理器不能因为"已相等"提前返回，
+  // 否则空态里的"全部"按钮会变成 no-op，用户只能等数据变化才能恢复。
   if (_region !== REGION_ALL && !counts.has(_region)) _region = REGION_ALL;
   // 完全没有节点时把筛选栏收起，避免只剩一个"全部"
   box.hidden = !nodes.length;
@@ -233,7 +240,8 @@ function renderRegionTabs(nodes) {
     b.className = 'region-tab' + (key === _region ? ' active' : '');
     b.innerHTML = label + '<em>' + count + '</em>';
     b.onclick = () => {
-      if (_region === key) return;
+      // 不因 _region === key 提前返回：地区消失时 _region 会被重置回 __all__，
+      // 此时点"全部"必须重新渲染，否则空态会一直卡住。
       _region = key;
       if (_lastNodes) render(_lastNodes);
     };
@@ -832,7 +840,9 @@ function renderDetailNet(n, samples) {
 }
 
 function renderDetailPing(samples, n) {
-  const win = pingWindow({ ping_history: samples, updated: n.updated }, _detailRange);
+  // 服务端已按 [end-range, end] 裁好了这段；这里不能再拿 n.updated（≈现在）
+  // 二次过滤，否则把时间轴往回拖后会把更早的半段数据错误丢掉。
+  const win = pingWindow({ ping_history: samples, updated: _detailEnd ?? n.updated }, _detailRange);
   _pingSamples = win;               // 悬停取值用；与图表是同一份数据
   hideChartHovers('ping');          // 马上要重画了，旧提示先收起
   const svg = document.querySelector('#node-detail .ping-svg');
@@ -1243,10 +1253,11 @@ function wireChartHover(cfg) {
       tip.append(s);
     });
     tip.hidden = false;
-    // 跟随光标：用 SVG 内的真实像素定位，再夹进容器，别让提示被裁掉
+    // 跟随光标：用 SVG 内的真实像素定位，再夹进容器，别让提示被裁掉。
+    // svg.offsetLeft 对 SVG 元素在 Chrome/Firefox 下是 undefined，改用上面算好的 rect。
     const bodyW = body.clientWidth || 0;
     const svgW = svg.clientWidth || 0;
-    const px = (svg.offsetLeft || 0) + (Number(xs[idx]) / 600) * svgW;
+    const px = (rect ? rect.left - body.getBoundingClientRect().left : 0) + (Number(xs[idx]) / 600) * svgW;
     const half = Math.min(140, (tip.offsetWidth || 0) / 2);
     tip.style.left = (bodyW ? Math.max(half + 4, Math.min(px, bodyW - half - 4)) : px) + 'px';
     tip.style.top = '2px';
@@ -1647,6 +1658,9 @@ async function loadAdmin() {
   const [keys, nodes, blocked, settings] = await Promise.all([
     api('/api/admin/keys'), api('/api/admin/nodes'), api('/api/admin/blocked'), api('/api/admin/settings'),
   ]);
+  // 服务端在 settings 里下发当前会话的 CSRF token；会话轮换后以这里为准，
+  // 否则旧 token 失效会让所有写操作 403。
+  if (settings && settings.csrf) _csrf = settings.csrf;
   const sig = JSON.stringify([keys, nodes, blocked, settings]);
   if (sig === lastAdminSig) return; // 数据没变化不重绘，避免打断正在编辑的输入
   lastAdminSig = sig;
@@ -1705,9 +1719,14 @@ function renderKeys(keys) {
     const use = document.createElement('button');
     use.textContent = '客户端安装'; use.className = 'small';
     use.onclick = async () => {
-      const s = (await api('/api/install.sh?key=' + encodeURIComponent(x.key))).script;
-      const base64 = btoa(String.fromCharCode(...new TextEncoder().encode(s)));
-      $('#install').textContent = `echo '${base64}' | base64 -d | bash`;
+      try {
+        const s = (await api('/api/install.sh?key=' + encodeURIComponent(x.key))).script;
+        // 一次性 spread 大数组会撞上引擎参数上限（RangeError），分块编码
+        const bytes = new TextEncoder().encode(s);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        $('#install').textContent = `echo '${btoa(bin)}' | base64 -d | bash`;
+      } catch (e) { alert(e.message); }
     };
     const del = document.createElement('button');
     del.textContent = '删除'; del.className = 'small danger';
@@ -1878,7 +1897,8 @@ const sp = $('#save-ping');
 if (sp) sp.onclick = async () => {
   try {
     const body = {};
-    ['ct', 'cu', 'cm'].forEach(k => { const v = $('#ping-' + k).value.trim(); if (v) body['ping_' + k] = v; });
+    // 空值也要提交（服务端空串 = 清空目标）；只提交非空会永远清不掉已配置的目标
+    ['ct', 'cu', 'cm'].forEach(k => { body['ping_' + k] = $('#ping-' + k).value.trim(); });
     await api('/api/admin/settings', { method: 'POST', body: JSON.stringify(body) });
     alert('Ping 目标已保存，请重新生成客户端安装命令');
     loadAdmin();

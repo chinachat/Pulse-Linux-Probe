@@ -1015,3 +1015,6 @@ footer svg { flex-shrink: 0; }
   .detail-actions { width: 100%; }
   #node-detail .detail-net { height: 90px; }
 }
+
+/* hidden 属性不能被作者样式里的 display 覆盖（地区标签栏/磁盘芯片等是 display:flex） */
+[hidden] { display: none !important; }
