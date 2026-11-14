@@ -98,11 +98,12 @@ mem_total=$(awk '/MemTotal/ {printf "%.0f\n", $2*1024}' /proc/meminfo 2>/dev/nul
 disk_total=$(df -Pk / 2>/dev/null | awk 'NR>1 {cap=0; for(i=2;i<=NF;i++) if($i ~ /^[0-9]+%$/){cap=i; break} if(cap<4) next; printf "%.0f\n", $(cap-3)*1024; exit}' 2>/dev/null || echo 0)
 
 # ---------- 规格信息（型号/内核/架构/虚拟化等，均为可选字段） ----------
-# 型号、内核、架构不会变：缓存到 /var/lib，避免每分钟重新解析 /proc/cpuinfo
+# 只缓存 /proc/cpuinfo 的解析结果（型号 / cache size）。内核和架构每次现取：
+# 内核会随升级变化，而 /var/lib 里的缓存重启也不会刷新，缓存住就会一直报旧内核。
 cpu_cache_file=/var/lib/linux-probe-cpuinfo
-cpu_model=""; cpu_cache=""; arch=""; kernel=""; kernel_full=""
-if test -f "$cpu_cache_file" && test "$(wc -l < "$cpu_cache_file" 2>/dev/null || echo 0)" -ge 5; then
-  { read -r cpu_model; read -r cpu_cache; read -r arch; read -r kernel; read -r kernel_full; } < "$cpu_cache_file" || true
+cpu_model=""; cpu_cache=""
+if test -f "$cpu_cache_file" && test "$(wc -l < "$cpu_cache_file" 2>/dev/null || echo 0)" -ge 2; then
+  { read -r cpu_model; read -r cpu_cache; } < "$cpu_cache_file" || true
 else
   # 优先级 model name(x86) > Hardware(ARM SBC) > Model(树莓派) > Processor(通用 ARM)。
   # 必须按优先级挑，不能靠"文件里谁先出现"——ARM 的 Processor 行在最前面，会盖住更有用的 Hardware。
@@ -115,11 +116,15 @@ else
   ' /proc/cpuinfo 2>/dev/null || true)
   # cache size 只有 x86 的 /proc/cpuinfo 有，ARM 一般取不到
   cpu_cache=$(awk '/^cache size[ \t]*:/ { v=$0; sub(/^[^:]*:[ \t]*/, "", v); print v; exit }' /proc/cpuinfo 2>/dev/null || true)
-  arch=$(uname -m 2>/dev/null || true)
-  kernel=$(uname -r 2>/dev/null || true)
-  kernel_full=$(uname -srmo 2>/dev/null || true)
-  printf '%s\n%s\n%s\n%s\n%s\n' "$cpu_model" "$cpu_cache" "$arch" "$kernel" "$kernel_full" > "$cpu_cache_file"
+  # 老版本缓存是 5 行（型号/cache/架构/内核/详情），这里只写要缓存的 2 行；
+  # 读到老文件时前 2 行含义相同，所以不用做数据迁移。
+  printf '%s\n%s\n' "$cpu_model" "$cpu_cache" > "$cpu_cache_file"
 fi
+arch=$(uname -m 2>/dev/null || true)
+kernel=$(uname -r 2>/dev/null || true)
+# -o（操作系统名）是 GNU 扩展，busybox 这类精简 uname 不认；认不出来就退回 -srm，
+# 退回来的内容少了 "GNU/Linux" 而已，不会串值。
+kernel_full=$(uname -srmo 2>/dev/null || uname -srm 2>/dev/null || true)
 # 当前主频是动态值，每次都重新取
 cpu_mhz=$(awk '/^cpu MHz/ {s+=$4; n++} END { if (n) printf "%.0f", s/n }' /proc/cpuinfo 2>/dev/null || true)
 if test -z "${cpu_mhz:-}"; then
