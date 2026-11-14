@@ -28,10 +28,19 @@ function makeEl(tag = 'div') {
     value: '',
     type: '',
     onclick: null,
+    parentNode: null,
     _class: '',
     _html: '',
   };
-  el.classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
+  el.classList = {
+    add: c => { el._class = [...new Set(el._class.split(/\s+/).filter(Boolean).concat(c))].join(' '); },
+    remove: c => { el._class = el._class.split(/\s+/).filter(x => x && x !== c).join(' '); },
+    toggle: (c, force) => {
+      const on = force === undefined ? !el.classList.contains(c) : !!force;
+      el.classList[on ? 'add' : 'remove'](c);
+    },
+    contains: c => el._class.split(/\s+/).filter(Boolean).includes(c),
+  };
   Object.defineProperty(el, 'className', { get: () => el._class, set: v => { el._class = v; } });
   Object.defineProperty(el, 'innerHTML', {
     get: () => el._html,
@@ -41,6 +50,9 @@ function makeEl(tag = 'div') {
     get: () => el.childNodes[el.childNodes.length - 1] || null,
   });
   Object.defineProperty(el, 'firstElementChild', { get: () => el.childNodes[0] || null });
+  // 卡片复用要靠 children 的顺序判断位置，所以这里得跟真实 DOM 一样按元素过滤
+  Object.defineProperty(el, 'children', { get: () => el.childNodes.filter(n => n && n.tagName) });
+  Object.defineProperty(el, 'childElementCount', { get: () => el.children.length });
   Object.defineProperty(el, 'parentElement', { get: () => makeEl() });
   Object.defineProperty(el, 'content', { get: () => ({ cloneNode: () => makeEl() }) });
   // querySelector 结果按选择器缓存：否则每次返回新对象，测试就没法检查
@@ -51,10 +63,31 @@ function makeEl(tag = 'div') {
     return found.get(sel);
   };
   el.querySelectorAll = () => [];
-  el.append = (...c) => { el.childNodes.push(...c); };
-  el.appendChild = c => { el.childNodes.push(c); return c; };
-  el.insertBefore = c => { el.childNodes.push(c); return c; };
-  el.remove = () => {};
+  // 真实的增删语义：移动元素时先从旧父节点摘下来，insertBefore 认参照节点。
+  // 少了这套语义，"只更新变化的卡片"根本没法测——旧桩会把同一张卡重复塞进去。
+  const detach = node => {
+    const p = node && node.parentNode;
+    if (!p || !p.childNodes) return;
+    const i = p.childNodes.indexOf(node);
+    if (i >= 0) p.childNodes.splice(i, 1);
+  };
+  el.append = (...nodes) => {
+    nodes.forEach(n => { if (n && n !== el) { detach(n); n.parentNode = el; el.childNodes.push(n); } });
+  };
+  el.appendChild = n => { el.append(n); return n; };
+  el.insertBefore = (n, ref) => {
+    detach(n);
+    n.parentNode = el;
+    const i = ref ? el.childNodes.indexOf(ref) : -1;
+    if (i >= 0) el.childNodes.splice(i, 0, n); else el.childNodes.push(n);
+    return n;
+  };
+  el.replaceChildren = (...nodes) => {
+    el.childNodes.slice().forEach(detach);
+    el.childNodes = [];
+    el.append(...nodes);
+  };
+  el.remove = () => { detach(el); el.parentNode = null; };
   el.focus = () => {};
   el.addEventListener = () => {};
   el.scrollIntoView = () => {};
@@ -404,6 +437,43 @@ test('render: 没有节点时显示"暂无节点"', () => {
   ctx.render([]);
   assert.match(registry['#nodes'].childNodes[0].innerHTML, /暂无节点上报/);
   assert.strictEqual(registry['#region-tabs'].hidden, true);
+});
+
+test('render: 卡片按 id 复用，刷新只更新内容不重建', () => {
+  const { ctx, registry } = loadApp();
+  const box = registry['#nodes'];
+  ctx.render(fakeNodes());
+  const first = box.childNodes.slice();
+  assert.strictEqual(first.length, 4);
+  assert.ok(first.every(el => el.dataset.nodeId), '每张卡都带着节点 id');
+
+  // 1) 数据没变：一张卡都不重建
+  ctx.render(fakeNodes());
+  assert.strictEqual(box.childNodes.length, 4, '重复渲染不该多出卡片');
+  assert.deepStrictEqual(box.childNodes, first, '元素应当还是原来那批');
+
+  // 2) 只有一个节点的 CPU 变了：元素不变，只是内容就地更新
+  ctx.render(fakeNodes().map(n => (n.id === 'a' ? Object.assign({}, n, { cpu: 77 }) : n)));
+  assert.deepStrictEqual(box.childNodes, first, '内容变化也不换元素');
+
+  // 3) 节点被删：只摘掉对应那张，其余元素原样保留
+  ctx.render(fakeNodes().slice(0, 3));
+  assert.strictEqual(box.childNodes.length, 3);
+  assert.deepStrictEqual(box.childNodes, first.filter(el => el.dataset.nodeId !== 'd'), '只掉了 d 那张');
+});
+
+test('卡片签名：内容、区间、主题任一变化都要重画', () => {
+  const { ctx } = loadApp();
+  const a = { id: 'n1', cpu: 10, memory: 20, disk: 30, online: true, history: [], ping_history: [] };
+  const same = { id: 'n1', cpu: 10, memory: 20, disk: 30, online: true, history: [], ping_history: [] };
+  assert.strictEqual(ctx.cardSignature(a, 3600, false), ctx.cardSignature(same, 3600, false));
+  assert.notStrictEqual(
+    ctx.cardSignature(a, 3600, false),
+    ctx.cardSignature(Object.assign({}, same, { cpu: 11 }), 3600, false),
+  );
+  // 换区间、切主题都会重画卡片上的图，也算"内容变了"
+  assert.notStrictEqual(ctx.cardSignature(a, 3600, false), ctx.cardSignature(same, 21600, false));
+  assert.notStrictEqual(ctx.cardSignature(a, 3600, false), ctx.cardSignature(same, 3600, true));
 });
 
 /* ---------------- 单节点详情页 ---------------- */

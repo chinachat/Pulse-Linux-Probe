@@ -219,6 +219,7 @@ function regionKey(node) {
   return (node.country || '').toUpperCase() || '??';
 }
 
+let _tabsSig = '';        // 上一次筛选栏的内容签名，没变就不重建
 function renderRegionTabs(nodes) {
   const box = $('#region-tabs');
   if (!box) return;
@@ -233,6 +234,10 @@ function renderRegionTabs(nodes) {
   if (_region !== REGION_ALL && !counts.has(_region)) _region = REGION_ALL;
   // 完全没有节点时把筛选栏收起，避免只剩一个"全部"
   box.hidden = !nodes.length;
+  // 地区集合、数量、选中项都没变就别重建——否则每次轮询整条筛选栏都闪一下
+  const sig = JSON.stringify([nodes.length, [...counts.entries()], _region]);
+  if (sig === _tabsSig && box.childElementCount) return;
+  _tabsSig = sig;
   box.innerHTML = '';
   const tab = (key, label, count) => {
     const b = document.createElement('button');
@@ -318,23 +323,85 @@ function pctLines(svg, samples, series, height = 96) {
 }
 
 /* ---------- 节点卡片 ---------- */
-function createCard(n, container) {
-  const e = $('#node-card').content.cloneNode(true);
+/* 卡片签名：卡片上看得见的内容 + 影响绘制的外部状态（延迟区间、主题）。
+   轮询刷新时只有签名变了的卡片才重画，没变的一张卡、一个 DOM 都不碰。 */
+function cardSignature(n, pingRange, dark) {
+  return JSON.stringify(n) + '|' + pingRange + '|' + (dark ? 'd' : 'l');
+}
+
+/* id -> { el, sig }。卡片按 id 复用：整块重建会让所有卡片每 5 秒闪一下，
+   hover 状态、进度条动画和滚动位置都会跟着重置。 */
+const _cards = new Map();
+
+/* 网格里当前的卡片。按 dataset.nodeId 认，不用 classList ——
+   测试桩里的元素没有 class，而真实 DOM 的卡片一定带着这个 id。 */
+function gridCards(box) {
+  const kids = Array.from(box.children || box.childNodes || []);
+  return kids.filter(el => el && el.dataset && el.dataset.nodeId);
+}
+
+const EMPTY_HTML = {
+  none: '<b>&#128225;</b><p>暂无节点上报</p><p>请在管理后台生成 API Key 并在目标主机安装客户端。</p>',
+  region: '<b>&#128269;</b><p>该地区暂无节点</p><p>切换到「全部」查看所有节点。</p>',
+};
+
+function findEmptyState(box) {
+  const kids = Array.from(box.children || box.childNodes || []);
+  return kids.find(el => el && el.dataset && el.dataset.empty === '1') || null;
+}
+
+/* 空态只建一次，文案没变就完全不动它 */
+function showEmptyState(box, kind) {
+  let el = findEmptyState(box);
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'empty-state';
+    el.dataset.empty = '1';
+    box.append(el);
+  }
+  if (el.dataset.kind !== kind) {
+    el.dataset.kind = kind;
+    el.innerHTML = EMPTY_HTML[kind];
+  }
+}
+
+function makeCard(n) {
+  const frag = $('#node-card').content.cloneNode(true);
+  const card = (frag.querySelector ? frag.querySelector('.card') : null) || frag.lastElementChild || frag;
+  card.dataset.nodeId = n.id;
+  card.tabIndex = 0;
+  card.setAttribute('role', 'button');
+  // 点击/键盘都读 dataset 里当下的 id：卡片是复用的，别把第一次那个节点闭包进去
+  const open = () => { location.hash = '#/node/' + card.dataset.nodeId; };
+  card.onclick = open;
+  card.onkeydown = ev => {
+    if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
+  };
+  fillCard(card, n, true);
+  return { el: card, sig: '' };
+}
+
+/* 就地更新一张卡片的内容：不换元素、不重建子树，所以不会闪。
+   fresh=true（第一次出现）时进度条从 0 动画到目标值，之后只更新宽度。 */
+function fillCard(card, n, fresh) {
   const ms = [n.cpu, n.memory, n.disk];
+  const title = n.name || n.hostname || '未命名节点';
   // 标题行
-  e.querySelector('strong').textContent = n.name || n.hostname || '未命名节点';
-  e.querySelector('.loc').innerHTML = countryFlag(n.country);
-  e.querySelector('i').className = n.online ? '' : 'offline';
-  e.querySelector('.status').textContent = n.online ? '在线' : '离线';
-  e.querySelector('.status').className = 'status ' + (n.online ? 'on' : 'off');
+  card.querySelector('strong').textContent = title;
+  card.querySelector('.loc').innerHTML = countryFlag(n.country);
+  card.querySelector('.node-title i').className = n.online ? '' : 'offline';
+  const st = card.querySelector('.status');
+  st.textContent = n.online ? '在线' : '离线';
+  st.className = 'status ' + (n.online ? 'on' : 'off');
   // OS 标签（图标为 span，颜色由 CSS mask + currentColor 控制，与文字同步）
-  e.querySelector('.os').innerHTML = osIcon(n.os);
-  // 资源进度条（先归零再动画到目标值）
-  e.querySelectorAll('.bar').forEach((x, i) => {
+  card.querySelector('.os').innerHTML = osIcon(n.os);
+  // 资源进度条
+  card.querySelectorAll('.bar').forEach((x, i) => {
     const v = ms[i] || 0;
     const fill = x.querySelector('.bar-fill');
-    fill.style.width = '0%';
-    requestAnimationFrame(() => { fill.style.width = v + '%'; });
+    if (fresh) fill.style.width = '0%';
+    const apply = () => { fill.style.width = v + '%'; };
+    if (fresh) requestAnimationFrame(apply); else apply();
     fill.style.background = v > 80 ? 'linear-gradient(90deg,var(--bar-hot-1),var(--bar-hot-2))'
       : v > 60 ? 'linear-gradient(90deg,var(--bar-mid-1),var(--bar-mid-2))'
       : 'linear-gradient(90deg,var(--bar-ok-1),var(--bar-ok-2))';
@@ -342,11 +409,11 @@ function createCard(n, container) {
     x.querySelector('small').textContent = [n.cpu_cores ? n.cpu_cores + '核' : '', bytes(n.mem_total), bytes(n.disk_total)][i];
   });
   // 网络实时面板
-  e.querySelector('.net').innerHTML = '<b>↓</b> ' + mbps(n.network_rx) + ' <b class="tx">↑</b> ' + mbps(n.network_tx);
-  e.querySelector('.traffic').innerHTML = '<span class="tag">累计</span> ' + bytesTotal(n.net_total_rx, n.net_total_tx);
+  card.querySelector('.net').innerHTML = '<b>↓</b> ' + mbps(n.network_rx) + ' <b class="tx">↑</b> ' + mbps(n.network_tx);
+  card.querySelector('.traffic').innerHTML = '<span class="tag">累计</span> ' + bytesTotal(n.net_total_rx, n.net_total_tx);
   // Ping 徽章 + 丢包率（丢包率跟随所选区间，与下面的图表一致）
   const win = pingWindow(n);
-  const prow = e.querySelector('.ping-row');
+  const prow = card.querySelector('.ping-row');
   if (prow) {
     const icons = PING_NAMES;
     const lr = {};
@@ -371,18 +438,8 @@ function createCard(n, container) {
     }).join('');
   }
   // 运行时长
-  e.querySelector('.uptime').innerHTML = '<span class="tag">运行</span> ' + duration(n.uptime);
-  container.append(e);
-  const card = container.lastElementChild;
-  // 整卡可点：进入单节点详情页。键盘也要能用，所以补 tabindex/role 和 Enter/Space。
-  card.tabIndex = 0;
-  card.setAttribute('role', 'button');
-  card.setAttribute('aria-label', '查看 ' + (n.name || n.hostname || '节点') + ' 的详情');
-  const openDetail = () => { location.hash = '#/node/' + n.id; };
-  card.onclick = openDetail;
-  card.onkeydown = ev => {
-    if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); openDetail(); }
-  };
+  card.querySelector('.uptime').innerHTML = '<span class="tag">运行</span> ' + duration(n.uptime);
+  card.setAttribute('aria-label', '查看 ' + title + ' 的详情');
   // Ping 延迟折线 + 丢包条（共用同一段区间）
   const ps = card.querySelector('.ping-svg');
   if (ps) pingChart(ps, win, 48);
@@ -396,36 +453,51 @@ function createCard(n, container) {
 }
 
 /* ---------- 仪表盘渲染 ---------- */
+/* 按 id 复用卡片：每 5 秒的轮询只更新变了的卡片内容，
+   不重建整块网格（否则所有卡片闪一下，hover/动效/滚动位置全丢）。 */
 function render(nodes) {
   _lastNodes = nodes;
+  const dark = document.body.classList.contains('dark');
   const shown = _region === REGION_ALL ? nodes : nodes.filter(n => regionKey(n) === _region);
   // 统计数字跟随筛选结果，避免"筛到一个地区却显示全网节点数"
   animateNumber($('#online'), shown.filter(n => n.online).length);
   animateNumber($('#total'), shown.length);
   const box = $('#nodes');
-  box.innerHTML = '';
-  // 空状态
-  if (!nodes.length) {
-    const d = document.createElement('div');
-    d.className = 'empty-state';
-    d.innerHTML = '<b>&#128225;</b><p>暂无节点上报</p><p>请在管理后台生成 API Key 并在目标主机安装客户端。</p>';
-    box.appendChild(d);
-    renderRegionTabs(nodes);
-    updateGroupNav();
-    return;
-  }
-  if (!shown.length) {
-    const d = document.createElement('div');
-    d.className = 'empty-state';
-    d.innerHTML = '<b>&#128269;</b><p>该地区暂无节点</p><p>切换到「全部」查看所有节点。</p>';
-    box.appendChild(d);
-    renderRegionTabs(nodes);
-    updateGroupNav();
-    return;
-  }
+
+  // 1) 已经从服务端消失的节点：卡片实例一起扔掉
+  const alive = new Set(nodes.map(n => n.id));
+  _cards.forEach((c, id) => { if (!alive.has(id)) { c.el.remove(); _cards.delete(id); } });
+
   // 平铺网格：在线优先、离线置后（组内保持 API 的名称排序）
   const sorted = [...shown].sort((a, b) => a.online === b.online ? 0 : a.online ? -1 : 1);
-  sorted.forEach(n => createCard(n, box));
+  const wanted = new Set(sorted.map(n => n.id));
+
+  // 2) 被地区筛掉的卡片：先从网格里摘下来（实例留着，切回来不用重建）
+  gridCards(box).forEach(el => { if (!wanted.has(el.dataset.nodeId)) el.remove(); });
+
+  // 3) 空状态：有卡片就撤掉，没卡片就补一份（文案没变则原样不动）
+  if (sorted.length) {
+    const empty = findEmptyState(box);
+    if (empty) empty.remove();
+  } else {
+    showEmptyState(box, nodes.length ? 'region' : 'none');
+  }
+
+  // 4) 逐个就位：已有的卡片不换元素，内容变了的才重画
+  sorted.forEach((n, i) => {
+    let c = _cards.get(n.id);
+    const sig = cardSignature(n, _pingRange, dark);
+    if (!c) {
+      c = makeCard(n);
+      _cards.set(n.id, c);
+    } else if (c.sig !== sig) {
+      fillCard(c.el, n, false);
+    }
+    c.sig = sig;
+    const at = gridCards(box)[i];
+    if (at !== c.el) box.insertBefore(c.el, at || null);
+  });
+
   renderRegionTabs(nodes);
   updateGroupNav();
 }
@@ -1953,24 +2025,32 @@ function updateDetailNav() {
   if (toDetail) toDetail.hidden = !onEvents;
 }
 
+let _navSig = '';         // 上一次导航里的节点名，没变就不重建
 function updateGroupNav() {
   const nav = $('#group-nav');
   if ($('#dashboard').hidden) { nav.style.display = 'none'; return; }
   nav.style.display = '';
-  nav.querySelectorAll('.nav-node').forEach(el => el.remove());
-  // 必须先断开：每次重绘都会生成一批全新的卡片，旧的被 remove 之后
-  // IntersectionObserver 仍持有引用，页面开久了会一直累积。
-  navObserver.disconnect();
-  document.querySelectorAll('.card').forEach(card => {
+  const cards = gridCards($('#nodes'));
+  const names = cards.map(card => {
     const s = card.querySelector('.node-title strong');
-    if (!s) return;
+    return s ? s.textContent : '';
+  });
+  // 卡片集合没变就不重建：每次轮询把整条导航拆了重装，纯属白闪
+  const sig = names.join('\u0001');
+  if (sig === _navSig && nav.querySelectorAll('.nav-node').length === names.length) return;
+  _navSig = sig;
+  nav.querySelectorAll('.nav-node').forEach(el => el.remove());
+  // 必须先断开：卡片真被移除时 IntersectionObserver 仍持有引用，
+  // 页面开久了会一直累积。
+  navObserver.disconnect();
+  cards.forEach((card, i) => {
     const na = document.createElement('a');
     na.className = 'nav-node';
-    na.textContent = s.textContent;
+    na.textContent = names[i];
     na.onclick = () => card.scrollIntoView({ behavior: 'smooth', block: 'center' });
     nav.insertBefore(na, nav.querySelector('.nav-top'));
   });
-  document.querySelectorAll('.card').forEach(c => navObserver.observe(c));
+  cards.forEach(c => navObserver.observe(c));
 }
 $('#group-nav .nav-top').onclick = () => window.scrollTo({ top: 0, behavior: 'smooth' });
 $('#nav-toggle').onclick = () => $('#group-nav').classList.toggle('visible');
