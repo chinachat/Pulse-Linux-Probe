@@ -462,6 +462,26 @@ test('render: 卡片按 id 复用，刷新只更新内容不重建', () => {
   assert.deepStrictEqual(box.childNodes, first.filter(el => el.dataset.nodeId !== 'd'), '只掉了 d 那张');
 });
 
+test('管理后台：节点卡片显示来源 IP，缺失时占位且不能复制', () => {
+  const { ctx, registry } = loadApp();
+  ctx.renderAdminNodes([{ id: 'n1', hostname: 'h1', name: 'a', country: 'CN', ip: '203.0.113.7', updated: 1 }]);
+  // registry 是懒创建的，得等 renderAdminNodes 里 querySelector 过之后再取
+  const box = registry['#admin-nodes'];
+  const card = box.childNodes[0];
+  assert.ok(card, '应渲染出一张节点卡片');
+  const row = card.childNodes.find(c => c && c.className === 'node-edit-ip');
+  assert.ok(row, '卡片里应有来源 IP 那一行');
+  assert.strictEqual(row.childNodes[1].textContent, '203.0.113.7', 'IP 用 textContent 写入');
+  assert.strictEqual(row.childNodes[2].disabled, false, '有 IP 时复制按钮可用');
+  assert.strictEqual(typeof row.childNodes[2].onclick, 'function', '复制按钮要绑处理函数');
+
+  // 老节点可能还没带来源地址：给占位符，复制按钮禁用
+  ctx.renderAdminNodes([{ id: 'n2', hostname: 'h2' }]);
+  const row2 = box.childNodes[0].childNodes.find(c => c && c.className === 'node-edit-ip');
+  assert.strictEqual(row2.childNodes[1].textContent, '—');
+  assert.strictEqual(row2.childNodes[2].disabled, true);
+});
+
 test('卡片签名：内容、区间、主题任一变化都要重画', () => {
   const { ctx } = loadApp();
   const a = { id: 'n1', cpu: 10, memory: 20, disk: 30, online: true, history: [], ping_history: [] };

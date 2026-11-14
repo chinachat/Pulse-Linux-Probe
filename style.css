@@ -959,6 +959,17 @@ input:focus {
 .node-edit-meta i.off { background: var(--offline); }
 .node-edit-actions { display: flex; gap: 8px; }
 .node-edit-actions button { flex: 1; }
+/* 来源 IP：只读一行，长了就省略号，右侧复制按钮 */
+.node-edit-ip { display: flex; align-items: center; gap: 8px; font: 10px var(--font-mono); color: var(--muted); }
+.node-edit-ip code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.node-edit-ip button { flex-shrink: 0; }
 .blocked-info { flex: 1; font: 13px var(--font-sans); }
 
 /* 提示与代码块 */

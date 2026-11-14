@@ -1571,22 +1571,31 @@ $('#dn-todetail').onclick = () => { location.hash = '#/node/' + (_detailId || ''
 $('#dn-dashboard').onclick = () => { location.hash = ''; };
 $('#dn-top').onclick = () => window.scrollTo({ top: 0, behavior: 'smooth' });
 
-$('#detail-share').onclick = async () => {
-  const btn = $('#detail-share');
-  const url = (typeof location !== 'undefined' && String(location.href || '')
-    .replace(/#.*$/, '') || '') + '#/node/' + (_detailId || '');
+/* 复制文本：navigator.clipboard 不可用（比如 http 下的老浏览器）就退回 execCommand。
+   传了 btn 就临时把它改成"已复制"，2 秒后还原。 */
+async function copyText(text, btn) {
+  if (!text) return;
+  const label = btn ? btn.textContent : '';
   try {
-    await navigator.clipboard.writeText(url);
+    await navigator.clipboard.writeText(text);
   } catch (_) {
     const ta = document.createElement('textarea');
-    ta.value = url;
+    ta.value = text;
     document.body.appendChild(ta);
     ta.select();
-    try { document.execCommand('copy'); } catch (_) { /* 复制不了就算了，链接已在地址栏 */ }
+    try { document.execCommand('copy'); } catch (_) { /* 复制不了就算了，内容本来就显示在页面上 */ }
     document.body.removeChild(ta);
   }
-  btn.textContent = '已复制';
-  setTimeout(() => { btn.textContent = '分享'; }, 2000);
+  if (btn) {
+    btn.textContent = '已复制';
+    setTimeout(() => { btn.textContent = label; }, 2000);
+  }
+}
+
+$('#detail-share').onclick = () => {
+  const url = (typeof location !== 'undefined' && String(location.href || '')
+    .replace(/#.*$/, '') || '') + '#/node/' + (_detailId || '');
+  copyText(url, $('#detail-share'));
 };
 
 /* ---------- 时间轴：预设区间 / 缩放 / 平移 / 框选 ---------- */
@@ -1842,6 +1851,23 @@ function renderAdminNodes(nodes) {
     metaText.textContent = online ? '在线' : '离线';
     meta.append(dot, metaText);
     head.append(title, meta);
+    // 来源 IP：只有管理接口下发（公开列表和节点详情都把它剥掉了），这里只读展示 + 复制
+    const ipRow = document.createElement('div');
+    ipRow.className = 'node-edit-ip';
+    const ipLabel = document.createElement('span');
+    ipLabel.textContent = '来源 IP';
+    const ipVal = document.createElement('code');
+    ipVal.textContent = x.ip || '—';       // 服务器数据一律走 textContent，绝不拼 innerHTML
+    ipVal.title = x.ip
+      ? '服务端看到的对端地址；在反向代理/NAT 后面可能是代理的地址'
+      : '这个节点还没有带来源地址的上报';
+    const ipCopy = document.createElement('button');
+    ipCopy.type = 'button';
+    ipCopy.className = 'small';
+    ipCopy.textContent = '复制';
+    ipCopy.disabled = !x.ip;
+    ipCopy.onclick = () => copyText(x.ip, ipCopy);
+    ipRow.append(ipLabel, ipVal, ipCopy);
     // 输入区
     const name = document.createElement('input');
     name.value = x.name || '';
@@ -1875,7 +1901,7 @@ function renderAdminNodes(nodes) {
     const foot = document.createElement('div');
     foot.className = 'node-edit-meta';
     foot.textContent = '最后上报: ' + (x.updated ? new Date(x.updated * 1000).toLocaleString('zh-CN', { hour12: false }) : '—');
-    card.append(head, name, country, actions, foot);
+    card.append(head, ipRow, name, country, actions, foot);
     n.append(card);
   });
 }
