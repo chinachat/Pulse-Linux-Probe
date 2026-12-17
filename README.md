@@ -14,10 +14,11 @@ real-time TCP ping monitoring from three Chinese carriers (CT/CU/CM).
 - **Hardware specs** — CPU cores, total memory, total disk capacity, cumulative traffic per node
 - **Network metrics** — real-time throughput (Mbps) + total upload/download (MB/GB/TB), plus a live canvas rate chart on every node card
 - **TCP ping** — CT (电信) / CU (联通) / CM (移动) latency badges with color coding (green ≤100ms / yellow ≤300ms / red >300ms) and packet-loss rate
-- **Ping history chart** — SVG area-gradient **line chart** for CT/CU/CM latency plus a **packet-loss strip** on the same time axis, with **time-axis tick labels** (hourly for a day, down to 10-minute steps when zoomed in). **Zoom the time axis** by dragging a region on the chart, `Ctrl`/`⌘` + wheel, or the `−`/`+` buttons; pan with `←`/`→`; `最新` snaps back to live. The server keeps a full **24 h at 1-minute resolution**
+- **Ping history chart** — SVG area-gradient **line chart** for CT/CU/CM latency plus a **packet-loss strip** on the same time axis, with **time-axis tick labels** (hourly for a day, down to 10-minute steps when zoomed in). **Zoom the time axis** with the mouse wheel over a chart (`Ctrl`/`⌘` + wheel is left to the browser) or the `−`/`+` buttons; hover to read the value at a time point; pan with `←`/`→`; `最新` snaps back to live. The server keeps a full **24 h at 1-minute resolution**
 - **OS detection** — distro icon tinted with the same color as the label via CSS mask + `currentColor` (crisp in both themes)
 - **Region filter** — a tab bar above the grid groups nodes by country (flag + count); picking a region shows only that region's cards
 - **Node detail page** — click any card (or open `#/node/<id>` directly) for a full-page view: CPU model / cores / MHz / L3 cache, distro + version + codename, kernel, process / thread counts, virtualization, swap and buff-cache, load average, plus **1 h / 6 h / 12 h / 24 h** charts for load (CPU/memory/disk), memory composition (used + buff-cache) and network rate. Also an **event log** derived on read (threshold breaches, offline gaps, ping timeout / loss / slow), a **per-NIC snapshot**, and a share-link button
+- **Multi-disk & hardware disks** — the agent reports every local mount point (`df`) plus the `lsblk` block-device tree; the detail page shows a disk summary, an aggregate-usage curve, a mount-point table, and maps filesystems back to their physical disks (falls back to the mount-point view without `lsblk`)
 - **Floating nav panel** — node anchors with scroll-spy highlighting, mobile slide-out, back-to-top
 - **Encrypted data file** — PBKDF2-HMAC-SHA256 key derivation + SHA-256 keystream + HMAC-SHA256 integrity, atomic writes, debounced saves
 - **Security** — CSRF protection, forced password + encryption key, non-root container, CSP/HSTS headers, rate-limited login, ping-target injection guard, node & body size caps
@@ -96,6 +97,7 @@ Set `PROBE_TRUST_PROXY=true` and `PROBE_PUBLIC_URL=https://probe.yourdomain.com`
 Reports every minute via cron:
 
 - CPU (1-second delta sampling) + iowait, memory usage + total, root disk usage + total
+- Multi-disk: every local mount point (total / used / %, `df -Pk`) plus the optional `lsblk` hardware-disk tree
 - Network rx/tx throughput (bytes/sec, loopback excluded) + cumulative totals + NIC errors/drops
 - Uptime, OS name + full version + codename, kernel, country code (cached 24h), CPU cores
 - Specs: **CPU model**, current MHz, architecture, L3 cache size, virtualization type
@@ -106,7 +108,7 @@ Reports every minute via cron:
 > simply omits what was never reported and shows an "older client" hint. **Re-run the client install
 > command on a node to collect them.**
 
-Country lookup caches result for 24 hours. OS info, CPU model and kernel are cached permanently.
+Country lookup caches its result for 24 hours. OS info, CPU model and cache size are cached in `/var/lib`; kernel version and architecture are read live on every run (a kernel upgrade shows up immediately).
 
 Ping history is kept for **1440 samples (24 hours at 1-minute resolution)** server-side
 (`PROBE_PING_HISTORY`), and load/network history for the same window (`PROBE_LOAD_HISTORY`).
@@ -119,7 +121,7 @@ size does not grow with the retained history. The full-resolution series for one
 
 1. **API Keys** — create, edit labels, revoke, generate client installer
 2. **Client Install** — one-liner copyable command, auto-embeds ping targets
-3. **Nodes** — card-grid layout; rename, set country, live online status + last-report time, delete (auto-blocks)
+3. **Nodes** — card-grid layout; rename, set country, live online status + last-report time, source-IP display/copy, delete (auto-blocks)
 4. **Blocked Nodes** — view and unblock
 5. **Account** — change admin username
 6. **Ping Targets** — configure three-carrier TCP ping endpoints (host:port)
